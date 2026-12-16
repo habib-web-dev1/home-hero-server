@@ -48,11 +48,43 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     }
   }
 
+  function freeTimes(day, taken) {
+    const now = new Date();
+    return times.filter(time => !taken.includes(time) && start(day, time) > now);
+  }
+
   async function openSlots(providerEmail, day) {
     const taken = await bookings.find({ providerEmail, bookingDate: day, slotKey: { $exists: true } },
       { projection: { timeSlot: 1, _id: 0 } }).map(visit => visit.timeSlot).toArray();
-    return times.filter(time => !taken.includes(time) && start(day, time) > new Date());
+    return freeTimes(day, taken);
   }
+
+  app.get("/providers", async (req, res) => {
+    const day = req.query.day ?? new Date(Date.now() + 6 * 3600000).toISOString().slice(0, 10);
+    if (!validDay(day)) return res.sendStatus(400);
+    const teams = await users.find({ teamId: /^bd-team-[0-9]{2}$/, role: { $in: ["provider", "admin"] } },
+      { projection: { name: 1, teamId: 1, email: 1, city: 1, area: 1 } }).sort({ name: 1 }).toArray();
+    const emails = teams.map(team => team.email);
+    const [rows, reservations] = await Promise.all([
+      services.find({ "provider.email": { $in: emails }, archivedAt: { $exists: false } },
+        { projection: { "provider.email": 1, name: 1, category: 1, serviceArea: 1, "reviews.rating": 1 } })
+        .sort({ name: 1 }).toArray(),
+      bookings.find({ providerEmail: { $in: emails }, bookingDate: day, slotKey: { $exists: true } },
+        { projection: { providerEmail: 1, timeSlot: 1 } }).toArray(),
+    ]);
+    const providers = teams.map(({ name, teamId, city, area, email }) => {
+      const owned = rows.filter(row => row.provider.email === email);
+      const ratings = owned.flatMap(row => row.reviews || []).map(r => Number(r.rating)).filter(n => n >= 1 && n <= 5);
+      const taken = reservations.filter(v => v.providerEmail === email).map(v => v.timeSlot);
+      return {
+        name, teamId, city, area, reviewCount: ratings.length,
+        rating: ratings.length ? ratings.reduce((sum, n) => sum + n, 0) / ratings.length : null,
+        slots: owned.length ? freeTimes(day, taken) : [],
+        listings: owned.map(({ _id, name, category, serviceArea }) => ({ _id, name, category, serviceArea })),
+      };
+    });
+    res.set("Cache-Control", "no-store").json({ day, providers });
+  });
 
   app.get("/providers/:teamId", async (req, res) => {
     const { teamId } = req.params;
