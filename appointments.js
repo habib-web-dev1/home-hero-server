@@ -67,7 +67,7 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     const emails = teams.map(team => team.email);
     const [rows, reservations] = await Promise.all([
       services.find({ "provider.email": { $in: emails }, archivedAt: { $exists: false } },
-        { projection: { "provider.email": 1, name: 1, category: 1, serviceArea: 1, "reviews.rating": 1 } })
+        { projection: { "provider.email": 1, name: 1, category: 1, serviceArea: 1, sourceId: 1, "reviews.rating": 1 } })
         .sort({ name: 1 }).toArray(),
       bookings.find({ providerEmail: { $in: emails }, bookingDate: day, slotKey: { $exists: true } },
         { projection: { providerEmail: 1, timeSlot: 1 } }).toArray(),
@@ -80,7 +80,7 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
         name, teamId, city, area, reviewCount: ratings.length,
         rating: ratings.length ? ratings.reduce((sum, n) => sum + n, 0) / ratings.length : null,
         slots: owned.length ? freeTimes(day, taken) : [],
-        listings: owned.map(({ _id, name, category, serviceArea }) => ({ _id, name, category, serviceArea })),
+        listings: owned.map(({ _id, name, category, serviceArea, sourceId }) => ({ _id, name, category, serviceArea, sourceId })),
       };
     });
     res.set("Cache-Control", "no-store").json({ day, providers });
@@ -95,7 +95,7 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
       { projection: { name: 1, email: 1, city: 1, area: 1 } });
     if (!team?.email) return res.sendStatus(404);
     const rows = await services.find({ "provider.email": team.email, archivedAt: { $exists: false } },
-      { projection: { name: 1, category: 1, image: 1, price: 1, currency: 1, unit: 1, serviceArea: 1,
+      { projection: { name: 1, category: 1, image: 1, price: 1, currency: 1, unit: 1, serviceArea: 1, sourceId: 1,
         "reviews.rating": 1, "reviews.comment": 1, "reviews.date": 1 } }).sort({ name: 1 }).toArray();
     const reviews = [];
     const listings = rows.map(({ reviews: feedback, ...item }) => {
