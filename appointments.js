@@ -1,3 +1,4 @@
+const { randomUUID } = require("node:crypto");
 const { ObjectId } = require("mongodb");
 
 const { starts: times, working, defaults, teamPattern } = require("./provider-profile");
@@ -56,7 +57,7 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
   async function openSlots(providerEmail, day, hours) {
     const taken = await bookings.find({ providerEmail, bookingDate: day, slotKey: { $exists: true } },
       { projection: { timeSlot: 1, _id: 0 } }).map(visit => visit.timeSlot).toArray();
-    return freeTimes(day, taken, hours);
+    return freeTimes(day, taken.flat(), hours);
   }
 
   app.get("/providers", async (req, res) => {
@@ -75,7 +76,7 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     const providers = teams.map(({ name, teamId, city, area, email, hours, serviceAreas, bio, photoVersion }) => {
       const owned = rows.filter(row => row.provider.email === email);
       const ratings = owned.flatMap(row => row.reviews || []).map(r => Number(r.rating)).filter(n => n >= 1 && n <= 5);
-      const taken = reservations.filter(v => v.providerEmail === email).map(v => v.timeSlot);
+      const taken = reservations.filter(v => v.providerEmail === email).flatMap(v => v.timeSlot);
       return {
         name, teamId, city, area, serviceAreas, bio, photoVersion, reviewCount: ratings.length,
         rating: ratings.length ? ratings.reduce((sum, n) => sum + n, 0) / ratings.length : null,
@@ -113,8 +114,53 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     });
   });
 
+  // A block reserves one or more keys in the same unique multikey index as visits.
+  // Replacing a day's keys is atomic, including when a customer books concurrently.
+  const today = () => new Date(Date.now() + 21600000).toISOString().slice(0, 10);
+  const blockKind = "calendar-block";
+  app.get("/provider-calendar", provider, async (req, res) => {
+    const blocks = await bookings.find({
+      kind: blockKind, providerEmail: req.identity.email, bookingDate: { $gte: today() },
+    }, { projection: { _id: 0, bookingDate: 1, timeSlot: 1, holiday: 1, revision: 1 } })
+      .sort({ bookingDate: 1 }).toArray();
+    res.json(blocks);
+  });
+
+  app.patch("/provider-calendar", provider, async (req, res) => {
+    const { bookingDate, slots, holiday = "", revision = null } = req.body || {};
+    if (!validDay(bookingDate) || bookingDate < today() ||
+        !Array.isArray(slots) || slots.length > times.length ||
+        !slots.every(slot => times.includes(slot)) || new Set(slots).size !== slots.length ||
+        typeof holiday !== "string" || holiday.length > 80 ||
+        (holiday.trim() && slots.length !== times.length) ||
+        (revision !== null && (typeof revision !== "string" || revision.length !== 36))) {
+      return res.status(400).json({ message: "Choose a valid date, time slots and holiday name." });
+    }
+    const providerEmail = req.identity.email;
+    const identity = { _id: [blockKind, providerEmail, bookingDate].join("|"), providerEmail, kind: blockKind };
+    const stale = { message: "Calendar changed. Refresh and try again." };
+    await reserve(res, async () => {
+      if (!slots.length) {
+        if (!revision || !(await bookings.deleteOne({ ...identity, revision })).deletedCount) {
+          return res.status(409).json(stale);
+        }
+        return res.json({ cleared: true });
+      }
+      const timeSlot = times.filter(time => slots.includes(time));
+      const doc = {
+        ...identity, bookingDate, timeSlot, holiday: holiday.trim(), revision: randomUUID(),
+        slotKey: timeSlot.map(time => [providerEmail, bookingDate, time].join("|")),
+      };
+      if (revision) {
+        const result = await bookings.replaceOne({ ...identity, revision }, doc);
+        if (!result.matchedCount) return res.status(409).json(stale);
+      } else await bookings.insertOne(doc);
+      res.json({ bookingDate, timeSlot, holiday: doc.holiday, revision: doc.revision });
+    });
+  });
+
   app.get("/bookings/provider", provider, async (req, res) => {
-    const visits = await bookings.find({ providerEmail: req.identity.email })
+    const visits = await bookings.find({ providerEmail: req.identity.email, kind: { $ne: "calendar-block" } })
       .sort({ updatedAt: -1, createdAt: -1 }).toArray();
     res.json(visits);
   });

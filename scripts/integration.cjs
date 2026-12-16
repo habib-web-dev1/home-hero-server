@@ -99,6 +99,31 @@ const { MongoClient } = require("mongodb");
     await request(imagePath, "user", "GET", undefined, 404);
     await request(endpoint, "provider", "PATCH", { ...initial, version: 2 });
     console.log("Provider editing, photo removal, location filters and schedule enforcement passed");
+    const calendar = "/provider-calendar";
+    const block = (slots, revision, holiday = "", code = 200) => request(calendar, "provider", "PATCH", {
+      bookingDate: visit.bookingDate, slots, revision, holiday,
+    }, code);
+    await request(calendar, "user", "GET", undefined, 403);
+    await request(calendar, "user", "PATCH", {}, 403);
+    await block(["07:00"], null, "", 400);
+    await block(["09:00"], null, "Invalid holiday", 400);
+    const daySlots = ["09:00", "11:00", "13:00", "15:00", "17:00"];
+    const closed = (await block(daySlots, null, "Private holiday")).data;
+    assert.equal((await request(calendar, "provider")).data[0].holiday, "Private holiday");
+    assert.deepEqual((await request(calendar, "admin")).data, []);
+    const directoryClosed = (await request("/providers?day=" + visit.bookingDate)).data;
+    assert.deepEqual(directoryClosed.providers[0].slots, []);
+    assert.doesNotMatch(JSON.stringify(directoryClosed), /Private holiday/);
+    assert.deepEqual((await request("/providers/bd-team-01?day=" + visit.bookingDate)).data.slots, []);
+    assert.equal((await request("/admin-stats", "admin")).data.bookingCount, 0);
+    assert.deepEqual((await request("/bookings/provider", "provider")).data, []);
+    await request("/bookings", "user", "POST", visit, 409);
+    const partial = (await block(["09:00", "13:00"], closed.revision)).data;
+    await block([], closed.revision, "", 409);
+    assert.deepEqual((await request("/bookings/availability/" + serviceId + "?day=" + visit.bookingDate)).data,
+      ["11:00", "15:00", "17:00"]);
+    await block([], partial.revision);
+    console.log("Provider holidays, private labels, partial closures and stale edit checks passed");
     const both = await Promise.all(
       [serviceId, other.data.insertedId].map((id) =>
         request("/bookings", "user", "POST", { ...visit, serviceId: id }, 0),
@@ -129,6 +154,13 @@ const { MongoClient } = require("mongodb");
     const list = await request("/bookings");
     assert.equal(list.data.length, 1);
     const id = list.data[0]._id;
+    await block(daySlots, null, "Conflict", 409);
+    const reserved = (await block(["11:00"])).data;
+    await request("/bookings/" + id, "user", "PATCH", {
+      ...visit, action: "reschedule", timeSlot: "11:00", version: 1,
+    }, 409);
+    assert.equal((await request("/bookings")).data[0].timeSlot, "09:00");
+    await block([], reserved.revision);
     await request("/bookings/provider/" + id, "provider", "PATCH", {
       action: "confirm",
       version: 1,

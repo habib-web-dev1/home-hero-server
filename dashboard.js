@@ -10,7 +10,7 @@ function monthKeys(now) {
 async function bookingSummary(bookings, filter, now = new Date()) {
   const months = monthKeys(now);
   const [result] = await bookings.aggregate([
-    { $match: filter },
+    { $match: filter.userEmail ? filter : { ...filter, kind: { $ne: "calendar-block" } } },
     { $project: {
       status: { $ifNull: ["$status", "unknown"] }, serviceName: 1, bookingDate: 1, timeSlot: 1,
       currency: { $ifNull: ["$currency", "USD"] },
