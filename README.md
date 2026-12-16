@@ -112,6 +112,8 @@ The [test script](scripts/bangladesh.cjs) creates temporary emulator accounts, c
 
 ## Deployment
 
+Firebase Admin is pinned to 13.10.0 because the 14.7.0 dependency chain failed to load on Vercel. Check the deployed health and catalog routes before upgrading.
+
 - [Vercel configuration](vercel.json) routes requests to [index.js](index.js). Set the production environment variables in Vercel and confirm the client origin and Firebase project ID.
 - Grant the database account access to `users`, `services`, `bookings`, `homePlans`, and `contactMessages`. The first reservation creates a unique sparse index on `bookings.slotKey`. Provision it ahead of time if the runtime cannot create indexes.
 - On staging, verify real Firebase sign-in, role restrictions, concurrent booking attempts, planner updates, and contact inbox delivery. Contact messages are stored in MongoDB. The API does not send email replies.
