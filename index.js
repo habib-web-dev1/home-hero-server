@@ -244,10 +244,14 @@ async function publicListings(filter, sort, skip, limit, details = false) {
     { $lookup: {
       from: "users", localField: "provider.email", foreignField: "email",
       as: "accounts", pipeline: [
-        { $match: { role: { $in: ["provider", "admin"] } } }, { $project: { _id: 1 } },
+        { $match: { role: { $in: ["provider", "admin"] } } }, { $project: { _id: 1, teamId: 1, name: 1 } },
       ],
     } },
-    { $set: { bookable: { $gt: [{ $size: "$accounts" }, 0] } } },
+    { $set: {
+      bookable: { $gt: [{ $size: "$accounts" }, 0] },
+      teamId: { $arrayElemAt: ["$accounts.teamId", 0] },
+      "provider.name": { $ifNull: [{ $arrayElemAt: ["$accounts.name", 0] }, "$provider.name"] },
+    } },
     { $project: { accounts: 0, ...(details ? { "reviews.userEmail": 0 } : { reviews: 0 }) } },
   ]).toArray();
 }

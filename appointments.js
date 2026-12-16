@@ -48,6 +48,39 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     }
   }
 
+  async function openSlots(providerEmail, day) {
+    const taken = await bookings.find({ providerEmail, bookingDate: day, slotKey: { $exists: true } },
+      { projection: { timeSlot: 1, _id: 0 } }).map(visit => visit.timeSlot).toArray();
+    return times.filter(time => !taken.includes(time) && start(day, time) > new Date());
+  }
+
+  app.get("/providers/:teamId", async (req, res) => {
+    const { teamId } = req.params;
+    const day = req.query.day ?? new Date(Date.now() + 6 * 3600000).toISOString().slice(0, 10);
+    if (!validDay(day)) return res.sendStatus(400);
+    if (!/^bd-team-[0-9]{2}$/.test(teamId)) return res.sendStatus(404);
+    const team = await users.findOne({ teamId, role: { $in: ["provider", "admin"] } },
+      { projection: { name: 1, email: 1, city: 1, area: 1 } });
+    if (!team?.email) return res.sendStatus(404);
+    const rows = await services.find({ "provider.email": team.email, archivedAt: { $exists: false } },
+      { projection: { name: 1, category: 1, image: 1, price: 1, currency: 1, unit: 1, serviceArea: 1,
+        "reviews.rating": 1, "reviews.comment": 1, "reviews.date": 1 } }).sort({ name: 1 }).toArray();
+    const reviews = [];
+    const listings = rows.map(({ reviews: feedback, ...item }) => {
+      for (const { rating, comment, date } of feedback || []) {
+        if (rating >= 1 && rating <= 5) reviews.push({ service: item.name, rating: Number(rating), comment, date });
+      }
+      return item;
+    });
+    reviews.sort((a, b) => new Date(b.date) - new Date(a.date));
+    const areas = [...new Set(rows.map(row => row.serviceArea).filter(Boolean))];
+    res.set("Cache-Control", "no-store").json({
+      teamId, name: team.name, city: team.city, area: team.area, areas, listings, reviews,
+      rating: reviews.length ? reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length : null,
+      day, slots: rows.length ? await openSlots(team.email, day) : [],
+    });
+  });
+
   app.get("/bookings/provider", provider, async (req, res) => {
     const visits = await bookings.find({ providerEmail: req.identity.email })
       .sort({ updatedAt: -1, createdAt: -1 }).toArray();
@@ -61,9 +94,7 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     if (!service) return res.sendStatus(404);
     const providerEmail = service.provider?.email;
     if (!await available(providerEmail)) return res.status(409).json(unavailable);
-    const taken = await bookings.find({ providerEmail, bookingDate: day, slotKey: { $exists: true } },
-      { projection: { timeSlot: 1, _id: 0 } }).map(visit => visit.timeSlot).toArray();
-    res.set("Cache-Control", "no-store").json(times.filter(time => !taken.includes(time) && start(day, time) > new Date()));
+    res.set("Cache-Control", "no-store").json(await openSlots(providerEmail, day));
   });
 
   app.post("/bookings", signedIn, async (req, res) => {

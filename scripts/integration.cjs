@@ -19,6 +19,7 @@ const { MongoClient } = require("mongodb");
       role,
       uid: role,
     }));
+    Object.assign(users[0], { teamId: "bd-team-01", name: "Fixture team", city: "Dhaka" });
     await db.collection("users").insertMany(users);
     require("firebase-admin/auth").getAuth().verifyIdToken = async (key) =>
       users.find((u) => u.uid === key);
@@ -78,6 +79,15 @@ const { MongoClient } = require("mongodb");
       "/bookings/availability/" + serviceId + "?day=" + visit.bookingDate,
     );
     assert(!slots.data.includes(visit.timeSlot));
+    const profilePath = "/providers/bd-team-01?day=" + visit.bookingDate;
+    const profile = (await request(profilePath)).data;
+    assert.deepEqual(profile.slots, slots.data);
+    assert.equal(profile.listings.length, 2);
+    assert.equal(profile.rating, null);
+    assert.deepEqual(profile.areas, ["Dhaka"]);
+    assert.equal((await request("/services/" + serviceId)).data.data.teamId, "bd-team-01");
+    await request("/providers/bd-team-01?day=incorrect", "user", "GET", undefined, 400);
+    await request("/providers/bd-team-99", "user", "GET", undefined, 404);
     const list = await request("/bookings");
     assert.equal(list.data.length, 1);
     const id = list.data[0]._id;
@@ -132,6 +142,11 @@ const { MongoClient } = require("mongodb");
       (await request("/user-stats/user@example.test")).data.totalSpent,
       45,
     );
+    const reviewed = (await request(profilePath)).data;
+    assert.equal(reviewed.rating, 5);
+    assert.equal(reviewed.reviews[0].comment, "Fixture review");
+    assert.doesNotMatch(JSON.stringify(reviewed), /@example[.]test|Sample address|reviewerName|userEmail|slotKey/);
+    console.log("Public profile, slot consistency and review privacy passed");
     console.log("Completion, review and revenue passed");
     await request("/planner", "user", "PATCH", {
       version: 0,
