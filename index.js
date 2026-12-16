@@ -230,9 +230,12 @@ app.patch("/users/admin/:id", admin, validateObjectId, async (req, res) => {
 // ================= SERVICE ROUTES =================
 
 // Compute missing legacy review metrics without rewriting original records.
+// Keep retired listings for historical visits and reviews only.
+const published = { archivedAt: { $exists: false } };
+
 async function publicListings(filter, sort, skip, limit, details = false) {
   return serviceCollection.aggregate([
-    { $match: filter },
+    { $match: { ...filter, ...published } },
     { $set: {
       averageRating: { $ifNull: [{ $avg: "$reviews.rating" }, 0] },
       reviewCount: { $size: { $ifNull: ["$reviews", []] } },
@@ -261,7 +264,7 @@ app.get("/services", async (req, res) => {
         [minPrice, maxPrice].some(v => v && !Number.isFinite(Number(v)))) {
       return res.sendStatus(400);
     }
-    const query = {};
+    const query = { ...published };
     const literal = value => new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, char => "\\" + char), "i");
     if (category && category !== "All Categories") query.category = literal(category.replaceAll("-", " "));
     if (req.query.currency === "BDT") query.currency = "BDT";
@@ -392,7 +395,7 @@ app.get("/services/user/:email", provider, async (req, res) => {
         .json({ success: false, message: "Invalid email format" });
     }
 
-    const query = { "provider.email": email };
+    const query = { ...published, "provider.email": email };
     const result = await serviceCollection
       .find(query)
       .sort({ createdAt: -1 })
@@ -417,7 +420,7 @@ app.patch("/services/:id", provider, validateObjectId, async (req, res) => {
     if (!validateService({ ...updateData, provider: { email: req.identity.email } }).valid) {
       return res.sendStatus(400);
     }
-    const query = { _id: new ObjectId(id), "provider.email": req.identity.email };
+    const query = { ...published, _id: new ObjectId(id), "provider.email": req.identity.email };
     const update = { $set: updateData };
     const result = await serviceCollection.updateOne(query, update);
 
@@ -439,7 +442,7 @@ app.patch("/services/:id", provider, validateObjectId, async (req, res) => {
 app.delete("/services/:id", provider, validateObjectId, async (req, res) => {
   try {
     const id = req.params.id;
-    const query = { _id: new ObjectId(id), "provider.email": req.identity.email };
+    const query = { ...published, _id: new ObjectId(id), "provider.email": req.identity.email };
     const active = await bookingCollection.findOne({
       serviceId: query._id, providerEmail: req.identity.email,
       status: { $in: ["pending", "confirmed", "in-progress"] },
@@ -511,7 +514,7 @@ const { bookingSummary } = require("./dashboard");
 app.get("/provider-stats/:email", provider, async (req, res) => {
   const email = req.identity.email;
   const [serviceCount, summary] = await Promise.all([
-    serviceCollection.countDocuments({ "provider.email": email }),
+    serviceCollection.countDocuments({ ...published, "provider.email": email }),
     bookingSummary(bookingCollection, { providerEmail: email }),
   ]);
   res.json({ serviceCount, ...summary });
@@ -519,7 +522,7 @@ app.get("/provider-stats/:email", provider, async (req, res) => {
 
 app.get("/admin-stats", admin, async (req, res) => {
   const [userCount, serviceCount, summary] = await Promise.all([
-    userCollection.countDocuments(), serviceCollection.countDocuments(),
+    userCollection.countDocuments(), serviceCollection.countDocuments(published),
     bookingSummary(bookingCollection, {}),
   ]);
   res.json({ userCount, serviceCount, ...summary });

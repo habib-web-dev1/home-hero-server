@@ -69,7 +69,7 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
   app.post("/bookings", signedIn, async (req, res) => {
     const { serviceId } = req.body;
     if (!ObjectId.isValid(serviceId)) return res.sendStatus(400);
-    const service = await services.findOne({ _id: new ObjectId(serviceId) });
+    const service = await services.findOne({ _id: new ObjectId(serviceId), archivedAt: { $exists: false } });
     if (!service) return res.sendStatus(404);
     const providerEmail = service.provider?.email;
     if (!await available(providerEmail)) return res.status(409).json(unavailable);

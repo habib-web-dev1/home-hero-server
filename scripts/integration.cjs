@@ -41,7 +41,7 @@ const { MongoClient } = require("mongodb");
       });
       const text = await r.text();
       if (code) assert.equal(r.status, code, path + " " + text.slice(0, 80));
-      return { status: r.status, data: JSON.parse(text) };
+      return { status: r.status, data: r.headers.get("content-type")?.includes("application/json") ? JSON.parse(text) : text };
     }
     const item = {
       name: "Fixture",
@@ -157,6 +157,16 @@ const { MongoClient } = require("mongodb");
     assert.equal((await request("/contact", "admin")).data.total, 1);
     await request("/contact/" + ref, "admin", "PATCH", { resolved: true });
     console.log("Planner, contact and inbox passed");
+    const { ObjectId } = require("mongodb");
+    await db.collection("services").updateOne({ _id: new ObjectId(serviceId) }, { $set: { archivedAt: new Date() } });
+    await request("/services/" + serviceId, "user", "GET", undefined, 404);
+    await request("/bookings", "user", "POST", { serviceId }, 404);
+    for (const path of ["/services", "/latest-services", "/services/user/provider%40example.test"]) {
+      const { data } = await request(path, "provider");
+      assert(!data.data.some(row => row._id === serviceId));
+    }
+    assert((await request("/bookings")).data.some(row => row.serviceId === serviceId));
+    console.log("Archived services hidden, new bookings blocked and history preserved");
   } finally {
     http?.close();
     await dbClient.close();
