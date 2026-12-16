@@ -108,7 +108,10 @@ const { MongoClient } = require("mongodb");
     await block(["07:00"], null, "", 400);
     await block(["09:00"], null, "Invalid holiday", 400);
     const daySlots = ["09:00", "11:00", "13:00", "15:00", "17:00"];
+    const publicMonth = "/availability/" + serviceId + "?month=" + visit.bookingDate.slice(0, 7);
+    const publicDay = async () => (await request(publicMonth)).data[visit.bookingDate];
     const closed = (await block(daySlots, null, "Private holiday")).data;
+    assert.deepEqual(await publicDay(), { open: [], holiday: true, blocked: daySlots });
     assert.equal((await request(calendar, "provider")).data[0].holiday, "Private holiday");
     assert.deepEqual((await request(calendar, "admin")).data, []);
     const directoryClosed = (await request("/providers?day=" + visit.bookingDate)).data;
@@ -122,7 +125,9 @@ const { MongoClient } = require("mongodb");
     await block([], closed.revision, "", 409);
     assert.deepEqual((await request("/bookings/availability/" + serviceId + "?day=" + visit.bookingDate)).data,
       ["11:00", "15:00", "17:00"]);
+    assert.deepEqual((await publicDay()).blocked, ["09:00", "13:00"]);
     await block([], partial.revision);
+    assert.deepEqual((await publicDay()).open, daySlots);
     console.log("Provider holidays, private labels, partial closures and stale edit checks passed");
     const both = await Promise.all(
       [serviceId, other.data.insertedId].map((id) =>

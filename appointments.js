@@ -118,6 +118,36 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
   // Replacing a day's keys is atomic, including when a customer books concurrently.
   const today = () => new Date(Date.now() + 21600000).toISOString().slice(0, 10);
   const blockKind = "calendar-block";
+  // Public month view exposes only availability, never visit details or holiday labels.
+  app.get("/availability/:id", validateObjectId, async (req, res) => {
+    const { month } = req.query;
+    if (typeof month !== "string" || !validDay(month + "-01")) return res.sendStatus(400);
+    const service = await services.findOne({ _id: new ObjectId(req.params.id), archivedAt: { $exists: false } },
+      { projection: { "provider.email": 1 } });
+    if (!service) return res.sendStatus(404);
+    const providerEmail = service.provider?.email;
+    const account = await available(providerEmail);
+    if (!account) return res.status(409).json(unavailable);
+    const entries = await bookings.find({
+      providerEmail, bookingDate: { $gte: month + "-01", $lte: month + "-31" }, slotKey: { $exists: true },
+    }, { projection: { _id: 0, bookingDate: 1, timeSlot: 1, kind: 1, holiday: 1 } }).toArray();
+    const days = {};
+    const first = today();
+    for (let i = 1; i <= 31; i++) {
+      const day = month + "-" + String(i).padStart(2, "0");
+      if (day < first || !validDay(day)) continue;
+      const records = entries.filter(row => row.bookingDate === day);
+      const block = records.find(row => row.kind === blockKind);
+      const open = freeTimes(day, records.flatMap(row => row.timeSlot), account.hours);
+      days[day] = {
+        open, holiday: Boolean(block?.holiday),
+        blocked: times.filter(time => !open.includes(time) && start(day, time) > new Date() &&
+          (block?.timeSlot.includes(time) || working(day, time, account.hours))),
+      };
+    }
+    res.set("Cache-Control", "no-store").json(days);
+  });
+
   app.get("/provider-calendar", provider, async (req, res) => {
     const blocks = await bookings.find({
       kind: blockKind, providerEmail: req.identity.email, bookingDate: { $gte: today() },
