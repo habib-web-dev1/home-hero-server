@@ -3,27 +3,31 @@ const cors = require("cors");
 require("dotenv").config();
 const { MongoClient, ServerApiVersion, ObjectId } = require("mongodb");
 
+const { initializeApp } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
+initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID || "hero-home-service" });
+
 const app = express();
 const port = process.env.PORT || 5000;
 
 // Enhanced Middleware
 app.use(
   cors({
-    origin: ["http://localhost:5173", "https://hero-home-service.web.app"],
+    origin: [
+      "http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173",
+      "http://127.0.0.1:4173", "https://hero-home-service.web.app", "https://hero-home-service.firebaseapp.com",
+      ...(process.env.CLIENT_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean),
+    ],
     credentials: true,
   })
 );
+app.use("/contact", express.json({ limit: "24kb" }));
 app.use(express.json({ limit: "10mb" }));
-
-// Request logging middleware
-app.use((req, res, next) => {
-  console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
-  next();
-});
 
 // Error handling middleware
 const errorHandler = (err, req, res, next) => {
-  console.error("Error:", err);
+  if ([400, 413].includes(err.status)) return res.status(err.status).json({ message: "Invalid request body." });
+  console.error("Request failed", err.name, err.code);
   res.status(500).json({
     success: false,
     message: "Internal server error",
@@ -76,7 +80,7 @@ const validateService = (service) => {
   return { valid: true };
 };
 
-const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@ahserver.lso3nfx.mongodb.net/?appName=AHServer`;
+const uri = process.env.MONGODB_URI || `mongodb+srv://${encodeURIComponent(process.env.DB_USER)}:${encodeURIComponent(process.env.DB_PASS)}@ahserver.lso3nfx.mongodb.net/?appName=AHServer`;
 
 // Create client
 const client = new MongoClient(uri, {
@@ -87,22 +91,10 @@ const client = new MongoClient(uri, {
   },
 });
 
-// Initialize database collections
-let db, serviceCollection, bookingCollection, userCollection;
-
-// Initialize MongoDB connection
-async function initializeDatabase() {
-  try {
-    // await client.connect(); // Optional for Vercel deployment
-    db = client.db("home_db");
-    serviceCollection = db.collection("services");
-    bookingCollection = db.collection("bookings");
-    userCollection = db.collection("users");
-    console.log("Connected to MongoDB successfully!");
-  } catch (error) {
-    console.error("MongoDB connection error:", error);
-  }
-}
+const db = client.db("home_db");
+const serviceCollection = db.collection("services");
+const bookingCollection = db.collection("bookings");
+const userCollection = db.collection("users");
 
 app.get("/", (req, res) => {
   res.json({
@@ -116,9 +108,36 @@ app.get("/", (req, res) => {
 // ================= USER & ROLE ROUTES =================
 
 // Save or Update user on Login/Register
-app.post("/users", async (req, res) => {
+function authorize(...roles) {
+  return async (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    const token = req.get("authorization")?.match(/^Bearer (\S+)$/i)?.[1];
+    if (!token) return res.sendStatus(401);
+    try {
+      req.identity = await getAuth().verifyIdToken(token);
+    } catch {
+      return res.sendStatus(401);
+    }
+    const { email, uid, email_verified } = req.identity;
+    if (!email || (req.params.email && req.params.email !== email)) return res.sendStatus(403);
+    const account = await userCollection.findOne({ email });
+    if (account && (account.uid ? account.uid !== uid : !email_verified)) {
+      return res.status(403).json({ message: "Verify your account email to access legacy records." });
+    }
+    req.role = account?.role || "user";
+    if (roles.length && !roles.includes(req.role)) return res.sendStatus(403);
+    next();
+  };
+}
+
+const signedIn = authorize();
+const provider = authorize("provider", "admin");
+const admin = authorize("admin");
+
+app.post("/users", signedIn, async (req, res) => {
   try {
-    const user = req.body;
+    const { email, uid } = req.identity;
+    const user = { email, uid, name: req.body.name, photoURL: req.body.photoURL };
     const query = { email: user.email };
     const existingUser = await userCollection.findOne(query);
 
@@ -139,22 +158,35 @@ app.post("/users", async (req, res) => {
 });
 
 // Get User Role
-app.get("/users/role/:email", async (req, res) => {
+app.get("/users/role/:email", signedIn, async (req, res) => {
   try {
-    const email = decodeURIComponent(req.params.email);
-    const user = await userCollection.findOne({ email });
-    const role = user?.role || "user";
-    res.json({ success: true, role });
+    res.json({ success: true, role: req.role });
   } catch (error) {
     console.error("Error fetching role:", error);
     res.status(500).json({ success: false, message: "Error fetching role" });
   }
 });
 
+app.patch("/users/me", signedIn, async (req, res) => {
+  const { name, photoURL } = req.body;
+  if (typeof name !== "string" || !name.trim() || name.length > 80 ||
+      (photoURL !== null && (typeof photoURL !== "string" || photoURL.length > 2048 || !photoURL.startsWith("https://")))) {
+    return res.sendStatus(400);
+  }
+  const { email, uid } = req.identity;
+  await userCollection.updateOne({ email }, {
+    $set: { name: name.trim(), photoURL, uid },
+    $setOnInsert: { role: "user", createdAt: new Date() },
+  }, { upsert: true });
+  res.json({ success: true });
+});
+
 // Admin Only: Get All Users
-app.get("/all-users", async (req, res) => {
+app.get("/all-users", admin, async (req, res) => {
   try {
-    const result = await userCollection.find().toArray();
+    const result = await userCollection.find({}, {
+      projection: { email: 1, role: 1, name: 1, createdAt: 1 },
+    }).sort({ createdAt: -1 }).toArray();
     res.send(result);
   } catch (error) {
     console.error("Error fetching users:", error);
@@ -163,15 +195,29 @@ app.get("/all-users", async (req, res) => {
 });
 
 // Update User Role (Admin Action)
-app.patch("/users/admin/:id", async (req, res) => {
+app.patch("/users/admin/:id", admin, validateObjectId, async (req, res) => {
   try {
     const id = req.params.id;
     const { role } = req.body;
-    const filter = { _id: new ObjectId(id) };
-    const updateDoc = {
-      $set: { role: role },
-    };
-    const result = await userCollection.updateOne(filter, updateDoc);
+    if (!["admin", "provider", "user"].includes(role)) return res.sendStatus(400);
+    if (req.body.previousRole !== undefined && !["admin", "provider", "user"].includes(req.body.previousRole)) return res.sendStatus(400);
+    const target = await userCollection.findOne({ _id: new ObjectId(id) });
+    if (!target) return res.sendStatus(404);
+    if (target.email === req.identity.email) {
+      return res.status(403).json({ message: "You cannot change your own role." });
+    }
+    if (role === "user" && target.role !== "user") {
+      const active = await bookingCollection.findOne({
+        providerEmail: target.email, status: { $in: ["pending", "confirmed", "in-progress"] },
+      });
+      if (active || await serviceCollection.findOne({ "provider.email": target.email })) {
+        return res.status(409).json({ message: "Resolve active visits and remove provider listings before switching to customer." });
+      }
+    }
+    const result = await userCollection.updateOne(
+      { _id: target._id, role: req.body.previousRole ?? target.role }, { $set: { role } }
+    );
+    if (!result.matchedCount) return res.status(409).json({ message: "Role changed. Refresh and retry." });
     res.send(result);
   } catch (error) {
     console.error("Error updating user role:", error);
@@ -183,56 +229,64 @@ app.patch("/users/admin/:id", async (req, res) => {
 
 // ================= SERVICE ROUTES =================
 
+// Compute missing legacy review metrics without rewriting original records.
+async function publicListings(filter, sort, skip, limit, details = false) {
+  return serviceCollection.aggregate([
+    { $match: filter },
+    { $set: {
+      averageRating: { $ifNull: [{ $avg: "$reviews.rating" }, 0] },
+      reviewCount: { $size: { $ifNull: ["$reviews", []] } },
+    } },
+    { $sort: sort }, { $skip: skip }, { $limit: limit },
+    { $lookup: {
+      from: "users", localField: "provider.email", foreignField: "email",
+      as: "accounts", pipeline: [
+        { $match: { role: { $in: ["provider", "admin"] } } }, { $project: { _id: 1 } },
+      ],
+    } },
+    { $set: { bookable: { $gt: [{ $size: "$accounts" }, 0] } } },
+    { $project: { accounts: 0, ...(details ? { "reviews.userEmail": 0 } : { reviews: 0 }) } },
+  ]).toArray();
+}
+
 // Get all services with pagination and filtering
 app.get("/services", async (req, res) => {
   try {
-    const {
-      page = 1,
-      limit = 20,
-      category,
-      minPrice,
-      maxPrice,
-      search,
-      sortBy = "createdAt",
-      sortOrder = "desc",
-    } = req.query;
-
-    let query = {};
-
-    // Category filter
-    if (category && category !== "All Categories") {
-      query.category = category;
+    const page = Number(req.query.page ?? 1);
+    const limit = Number(req.query.limit ?? 20);
+    const { category, location, search, minPrice, maxPrice, sortBy, sortOrder } = req.query;
+    if (!Number.isSafeInteger(page) || page < 1 || page > 100000 ||
+        !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+        Object.values(req.query).some(v => typeof v !== "string" || v.length > 160) ||
+        [minPrice, maxPrice].some(v => v && !Number.isFinite(Number(v)))) {
+      return res.sendStatus(400);
     }
-
-    // Price range filter
+    const query = {};
+    const literal = value => new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, char => "\\" + char), "i");
+    if (category && category !== "All Categories") query.category = literal(category.replaceAll("-", " "));
+    if (req.query.currency === "BDT") query.currency = "BDT";
+    if (req.query.currency === "USD") query.currency = { $in: [null, "USD"] };
     if (minPrice || maxPrice) {
       query.price = {};
-      if (minPrice) query.price.$gte = parseFloat(minPrice);
-      if (maxPrice) query.price.$lte = parseFloat(maxPrice);
+      if (minPrice) query.price.$gte = Number(minPrice);
+      if (maxPrice) query.price.$lte = Number(maxPrice);
     }
-
-    // Search filter
     if (search) {
-      query.$or = [
-        { name: { $regex: search, $options: "i" } },
-        { description: { $regex: search, $options: "i" } },
-        { category: { $regex: search, $options: "i" } },
-        { "provider.name": { $regex: search, $options: "i" } },
-      ];
+      query.$or = ["name", "description", "category", "provider.name"].map(key => ({ [key]: literal(search) }));
     }
+    if (location) {
+      query.$and = [{ $or: [{ serviceArea: literal(location) }, { "provider.location": literal(location) }] }];
+    }
+    if (req.query.available === "true") {
+      const emails = await userCollection.find({ role: { $in: ["provider", "admin"] } },
+        { projection: { _id: 0, email: 1 } }).map(account => account.email).toArray();
+      query["provider.email"] = { $in: emails };
+    }
+    const field = ["price", "averageRating", "reviewCount"].includes(sortBy) ? sortBy : "createdAt";
+    const sortOptions = { [field]: sortOrder === "asc" ? 1 : -1, _id: -1 };
+    const skip = (page - 1) * limit;
 
-    // Sorting
-    const sortOptions = {};
-    sortOptions[sortBy] = sortOrder === "desc" ? -1 : 1;
-
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-
-    const services = await serviceCollection
-      .find(query)
-      .sort(sortOptions)
-      .skip(skip)
-      .limit(parseInt(limit))
-      .toArray();
+    const services = await publicListings(query, sortOptions, skip, limit);
 
     const total = await serviceCollection.countDocuments(query);
 
@@ -258,7 +312,7 @@ app.get("/services/:id", validateObjectId, async (req, res) => {
   try {
     const id = req.params.id;
     const query = { _id: new ObjectId(id) };
-    const result = await serviceCollection.findOne(query);
+    const [result] = await publicListings(query, { _id: 1 }, 0, 1, true);
 
     if (!result) {
       return res
@@ -277,16 +331,13 @@ app.get("/services/:id", validateObjectId, async (req, res) => {
 
 app.get("/latest-services", async (req, res) => {
   try {
-    const { limit = 6 } = req.query;
+    const limit = Number(req.query.limit ?? 6);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) return res.sendStatus(400);
     const sortCriteria = {
       createdAt: -1,
       averageRating: -1,
     };
-    const result = await serviceCollection
-      .find({})
-      .sort(sortCriteria)
-      .limit(parseInt(limit))
-      .toArray();
+    const result = await publicListings({}, sortCriteria, 0, limit);
     res.json({ success: true, data: result });
   } catch (error) {
     console.error("Error fetching latest services:", error);
@@ -296,9 +347,12 @@ app.get("/latest-services", async (req, res) => {
   }
 });
 
-app.post("/services", async (req, res) => {
+app.post("/services", provider, async (req, res) => {
   try {
-    const serviceData = req.body;
+    const { name, category, price, description, image } = req.body;
+    const serviceData = { name, category, price, description, image,
+      serviceArea: String(req.body.serviceArea || "").trim().slice(0, 120),
+      provider: { name: req.body.provider?.name, email: req.identity.email } };
 
     // Validate service data
     const validation = validateService(serviceData);
@@ -310,6 +364,7 @@ app.post("/services", async (req, res) => {
 
     const newService = {
       ...serviceData,
+      currency: req.body.currency === "BDT" ? "BDT" : "USD",
       price: parseFloat(serviceData.price),
       reviews: [],
       averageRating: 0,
@@ -328,7 +383,7 @@ app.post("/services", async (req, res) => {
   }
 });
 
-app.get("/services/user/:email", async (req, res) => {
+app.get("/services/user/:email", provider, async (req, res) => {
   try {
     const email = req.params.email;
     if (!validateEmail(email)) {
@@ -351,19 +406,18 @@ app.get("/services/user/:email", async (req, res) => {
   }
 });
 
-app.patch("/services/:id", validateObjectId, async (req, res) => {
+app.patch("/services/:id", provider, validateObjectId, async (req, res) => {
   try {
     const id = req.params.id;
-    const updateData = { ...req.body, updatedAt: new Date() };
-
-    // Remove fields that shouldn't be updated directly
-    delete updateData._id;
-    delete updateData.reviews;
-    delete updateData.averageRating;
-    delete updateData.reviewCount;
-    delete updateData.createdAt;
-
-    const query = { _id: new ObjectId(id) };
+    const { name, category, description, image, price } = req.body;
+    const updateData = { name, category, description, image, price, updatedAt: new Date() };
+    if (typeof req.body.serviceArea === "string") {
+      updateData.serviceArea = req.body.serviceArea.trim().slice(0, 120);
+    }
+    if (!validateService({ ...updateData, provider: { email: req.identity.email } }).valid) {
+      return res.sendStatus(400);
+    }
+    const query = { _id: new ObjectId(id), "provider.email": req.identity.email };
     const update = { $set: updateData };
     const result = await serviceCollection.updateOne(query, update);
 
@@ -382,10 +436,15 @@ app.patch("/services/:id", validateObjectId, async (req, res) => {
   }
 });
 
-app.delete("/services/:id", validateObjectId, async (req, res) => {
+app.delete("/services/:id", provider, validateObjectId, async (req, res) => {
   try {
     const id = req.params.id;
-    const query = { _id: new ObjectId(id) };
+    const query = { _id: new ObjectId(id), "provider.email": req.identity.email };
+    const active = await bookingCollection.findOne({
+      serviceId: query._id, providerEmail: req.identity.email,
+      status: { $in: ["pending", "confirmed", "in-progress"] },
+    });
+    if (active) return res.status(409).json({ message: "Resolve active visits before deleting this service." });
     const result = await serviceCollection.deleteOne(query);
 
     if (result.deletedCount === 0) {
@@ -405,10 +464,13 @@ app.delete("/services/:id", validateObjectId, async (req, res) => {
 
 // ================= BOOKING ROUTES =================
 
-app.get("/bookings", async (req, res) => {
+app.get("/bookings", signedIn, async (req, res) => {
   try {
-    const result = await bookingCollection.find().toArray();
-    res.send(result);
+    const result = await bookingCollection.find({ userEmail: req.identity.email }).sort({ createdAt: -1 }).toArray();
+    const reviewed = await serviceCollection.find({ "reviews.userEmail": req.identity.email },
+      { projection: { _id: 1 } }).map(item => item._id).toArray();
+    const ids = new Set(reviewed.map(String));
+    res.send(result.map(b => ({ ...b, hasReviewed: ids.has(String(b.serviceId)) })));
   } catch (error) {
     console.error("Error fetching bookings:", error);
     res
@@ -417,166 +479,65 @@ app.get("/bookings", async (req, res) => {
   }
 });
 
-app.post("/bookings", async (req, res) => {
-  const booking = req.body;
-  try {
-    const bookingToInsert = {
-      ...booking,
-      serviceId: new ObjectId(booking.serviceId),
-      createdAt: new Date(),
-    };
-    const result = await bookingCollection.insertOne(bookingToInsert);
-    res.status(201).send(result);
-  } catch (e) {
-    res.status(400).send({ message: "Invalid ID format." });
-  }
-});
-
-app.delete("/bookings/:id", async (req, res) => {
-  try {
-    const id = req.params.id;
-    const query = { _id: new ObjectId(id) };
-    const result = await bookingCollection.deleteOne(query);
-    res.send(result);
-  } catch (error) {
-    console.error("Error deleting booking:", error);
-    res.status(500).json({ success: false, message: "Error deleting booking" });
-  }
-});
-
 // ================= REVIEW LOGIC =================
 
-app.post("/services/:serviceId/review", async (req, res) => {
-  const serviceIdString = req.params.serviceId;
-  const reviewData = req.body;
-  const serviceObjectId = new ObjectId(serviceIdString);
-
-  const reviewToInsert = {
-    ...reviewData,
-    date: new Date(reviewData.date),
-    rating: parseInt(reviewData.rating),
-  };
-
-  try {
-    const updateResult = await serviceCollection.updateOne(
-      { _id: serviceObjectId },
-      { $push: { reviews: reviewToInsert } }
-    );
-
-    if (updateResult.modifiedCount === 1) {
-      const updatedService = await serviceCollection.findOne({
-        _id: serviceObjectId,
-      });
-      if (updatedService?.reviews) {
-        const reviews = updatedService.reviews;
-        const totalReviews = reviews.length;
-        const ratingSum = reviews.reduce((sum, r) => sum + r.rating, 0);
-        const newAverageRating =
-          totalReviews > 0 ? ratingSum / totalReviews : 0;
-
-        await serviceCollection.updateOne(
-          { _id: serviceObjectId },
-          {
-            $set: {
-              averageRating: newAverageRating,
-              reviewCount: totalReviews,
-            },
-          }
-        );
-      }
-      res.send({ success: true, message: "Review added successfully." });
-    }
-  } catch (error) {
-    res.status(500).send({ success: false, message: "Internal server error." });
+app.post("/services/:serviceId/review", signedIn, async (req, res) => {
+  const { rating, comment } = req.body;
+  const userEmail = req.identity.email;
+  if (!ObjectId.isValid(req.params.serviceId) || !Number.isInteger(Number(rating)) ||
+      rating < 1 || rating > 5 || typeof comment !== "string" || !comment.trim() ||
+      comment.length > 2000) return res.sendStatus(400);
+  const serviceId = new ObjectId(req.params.serviceId);
+  if (!await bookingCollection.findOne({ serviceId, userEmail, status: "completed" })) {
+    return res.status(403).json({ message: "Complete a booking before reviewing." });
   }
+  const review = { userEmail, reviewerName: req.identity.name || "Customer",
+    rating: Number(rating), comment: comment.trim(), date: new Date() };
+  const result = await serviceCollection.updateOne(
+    { _id: serviceId, "reviews.userEmail": { $ne: userEmail } },
+    [
+      { $set: { reviews: { $concatArrays: [{ $ifNull: ["$reviews", []] }, { $literal: [review] }] } } },
+      { $set: { averageRating: { $avg: "$reviews.rating" }, reviewCount: { $size: "$reviews" } } }
+    ]
+  );
+  if (!result.modifiedCount) return res.sendStatus(409);
+  res.json({ success: true });
 });
 
 // ================= STATS ROUTES =================
 
-// Dashboard Stats Route
-app.get("/provider-stats/:email", async (req, res) => {
-  try {
-    const email = req.params.email;
+const { bookingSummary } = require("./dashboard");
 
-    // For now, let's return sample data that matches your user roles
-    // This will make the dashboard show data immediately
-    let stats = {
-      serviceCount: 0,
-      bookingCount: 0,
-      totalRevenue: 0,
-    };
-
-    if (email === "provider@gmail.com") {
-      stats = {
-        serviceCount: 8,
-        bookingCount: 12,
-        totalRevenue: 1250,
-      };
-    } else if (email === "admin@gmail.com") {
-      stats = {
-        serviceCount: 15,
-        bookingCount: 25,
-        totalRevenue: 2800,
-      };
-    }
-
-    res.send(stats);
-  } catch (error) {
-    console.error("Provider stats fetch error:", error);
-    res.status(500).send({ message: "Internal Server Error" });
-  }
+app.get("/provider-stats/:email", provider, async (req, res) => {
+  const email = req.identity.email;
+  const [serviceCount, summary] = await Promise.all([
+    serviceCollection.countDocuments({ "provider.email": email }),
+    bookingSummary(bookingCollection, { providerEmail: email }),
+  ]);
+  res.json({ serviceCount, ...summary });
 });
 
-// Admin Stats
-app.get("/admin-stats", async (req, res) => {
-  try {
-    // Get real counts from database
-    const userCount = await userCollection.countDocuments();
-    const serviceCount = await serviceCollection.countDocuments();
-    const bookingCount = await bookingCollection.countDocuments();
-
-    // Calculate real revenue from bookings
-    const bookings = await bookingCollection.find().toArray();
-    const totalRevenue = bookings.reduce(
-      (sum, b) => sum + (parseFloat(b.price) || 0),
-      0
-    );
-
-    res.send({ userCount, serviceCount, bookingCount, totalRevenue });
-  } catch (error) {
-    console.error("Admin stats error:", error);
-    res.status(500).send({ message: "Internal Server Error" });
-  }
+app.get("/admin-stats", admin, async (req, res) => {
+  const [userCount, serviceCount, summary] = await Promise.all([
+    userCollection.countDocuments(), serviceCollection.countDocuments(),
+    bookingSummary(bookingCollection, {}),
+  ]);
+  res.json({ userCount, serviceCount, ...summary });
 });
 
-// User (Customer) Stats
-app.get("/user-stats/:email", async (req, res) => {
-  try {
-    const email = req.params.email;
+app.get("/user-stats/:email", signedIn, async (req, res) => {
+  const email = req.identity.email;
+  const [reviewCount, summary] = await Promise.all([
+    serviceCollection.countDocuments({ "reviews.userEmail": email }),
+    bookingSummary(bookingCollection, { userEmail: email }),
+  ]);
+  res.json({ reviewCount, ...summary, totalSpent: summary.totalRevenue });
+});
 
-    // Get real user bookings
-    const bookingCount = await bookingCollection.countDocuments({
-      userEmail: email,
-    });
-
-    const bookings = await bookingCollection
-      .find({ userEmail: email })
-      .toArray();
-    const totalSpent = bookings.reduce(
-      (sum, b) => sum + (parseFloat(b.price) || 0),
-      0
-    );
-
-    res.send({
-      bookingCount,
-      totalSpent,
-      reviewCount: Math.floor(bookingCount * 0.7), // Estimate 70% review rate
-      pendingCount: bookings.filter((b) => b.status === "pending").length,
-    });
-  } catch (error) {
-    console.error("User stats error:", error);
-    res.status(500).send({ message: "Internal Server Error" });
-  }
+require("./contact")(app, admin, validateObjectId, db.collection("contactMessages"));
+require("./planner")(app, signedIn, db.collection("homePlans"));
+require("./appointments")(app, {
+  signedIn, provider, validateObjectId, bookings: bookingCollection, services: serviceCollection, users: userCollection,
 });
 
 // Use error handling middleware
@@ -587,9 +548,11 @@ app.use((req, res) => {
   res.status(404).json({ success: false, message: "Route not found" });
 });
 
-// Initialize database and start server
-initializeDatabase().then(() => {
+// Start the local server
+
+module.exports = app;
+if (require.main === module) {
   app.listen(port, () => {
     console.log(`Hero Home server is running on port ${port}`);
   });
-});
+}

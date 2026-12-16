@@ -1,199 +1,122 @@
 <div align="center">
 
-# 🏠 HomeHero — Server
+# HomeHero · REST API
 
-### _The backbone powering the HomeHero services platform._
+The API for HomeHero's service catalog, provider schedules, customer bookings, and role-based dashboards.
 
-[![Live API](https://img.shields.io/badge/🚀_Deployed_on-Vercel-000000?style=for-the-badge&logo=vercel)](https://vercel.com/)
-[![Node.js](https://img.shields.io/badge/Node.js-Express_5-339933?style=for-the-badge&logo=node.js)](https://nodejs.org/)
-[![MongoDB](https://img.shields.io/badge/MongoDB-Atlas-47A248?style=for-the-badge&logo=mongodb)](https://www.mongodb.com/atlas)
-[![License](https://img.shields.io/badge/License-ISC-blue?style=for-the-badge)](LICENSE)
+[Hosted API](https://home-hero-server-kappa.vercel.app/) · [Client repository](https://github.com/habib-web-dev1/home-hero-client) · [API reference](#api-reference)
+
+**Node.js** · **Express 5** · **MongoDB 7 driver** · **Firebase Admin** · **Vercel**
 
 </div>
 
----
+## Local setup
 
-## ✨ About
+Use Node.js 22.12 or newer, npm, a development MongoDB instance, and a Firebase project shared with the client. Run commands from the server repository root.
 
-**HomeHero Server** is the RESTful API backend for the HomeHero platform. It handles users, services, bookings, reviews, and role-based statistics — all backed by **MongoDB Atlas** and deployed on **Vercel**.
+1. Install dependencies with `npm ci`.
+2. Create a private `.env` file. Replace the project ID with your Firebase project ID.
+3. Start MongoDB, then run `npm start`.
 
-🌐 **Frontend:** [https://hero-home-service.web.app/](https://hero-home-service.web.app/)
-
----
-
-## 📡 API Overview
-
-### 🔐 User & Role Routes
-
-| Method  | Endpoint             | Description                       |
-| ------- | -------------------- | --------------------------------- |
-| `POST`  | `/users`             | Register or find an existing user |
-| `GET`   | `/users/role/:email` | Get a user's role                 |
-| `GET`   | `/all-users`         | Get all users (Admin only)        |
-| `PATCH` | `/users/admin/:id`   | Update a user's role              |
-
-### 🛠️ Service Routes
-
-| Method   | Endpoint                | Description                                          |
-| -------- | ----------------------- | ---------------------------------------------------- |
-| `GET`    | `/services`             | Get all services (paginated, filterable, searchable) |
-| `GET`    | `/services/:id`         | Get a single service by ID                           |
-| `GET`    | `/latest-services`      | Get the latest/top-rated services                    |
-| `GET`    | `/services/user/:email` | Get services listed by a provider                    |
-| `POST`   | `/services`             | Create a new service                                 |
-| `PATCH`  | `/services/:id`         | Update a service                                     |
-| `DELETE` | `/services/:id`         | Delete a service                                     |
-
-### 📅 Booking Routes
-
-| Method   | Endpoint        | Description          |
-| -------- | --------------- | -------------------- |
-| `GET`    | `/bookings`     | Get all bookings     |
-| `POST`   | `/bookings`     | Create a new booking |
-| `DELETE` | `/bookings/:id` | Cancel a booking     |
-
-### ⭐ Review Routes
-
-| Method | Endpoint                      | Description               |
-| ------ | ----------------------------- | ------------------------- |
-| `POST` | `/services/:serviceId/review` | Add a review to a service |
-
-### 📊 Stats Routes
-
-| Method | Endpoint                 | Description                   |
-| ------ | ------------------------ | ----------------------------- |
-| `GET`  | `/admin-stats`           | Platform-wide stats for admin |
-| `GET`  | `/provider-stats/:email` | Stats for a service provider  |
-| `GET`  | `/user-stats/:email`     | Stats for a regular customer  |
-
----
-
-## 🔍 Query Parameters — `/services`
-
-The services endpoint supports powerful filtering:
-
-| Param       | Type   | Description                                  |
-| ----------- | ------ | -------------------------------------------- |
-| `page`      | number | Page number (default: 1)                     |
-| `limit`     | number | Items per page (default: 20)                 |
-| `category`  | string | Filter by category                           |
-| `minPrice`  | number | Minimum price filter                         |
-| `maxPrice`  | number | Maximum price filter                         |
-| `search`    | string | Search name, description, category, provider |
-| `sortBy`    | string | Field to sort by (default: `createdAt`)      |
-| `sortOrder` | string | `asc` or `desc` (default: `desc`)            |
-
----
-
-## 🛠️ Tech Stack
-
-| Category    | Technology                          |
-| ----------- | ----------------------------------- |
-| Runtime     | Node.js                             |
-| Framework   | Express 5                           |
-| Database    | MongoDB Atlas (via Mongoose driver) |
-| Environment | dotenv                              |
-| CORS        | cors                                |
-| Deployment  | Vercel                              |
-
----
-
-## 🗂️ Project Structure
-
-```
-home-hero-server/
-├── index.js          # Main server entry point
-├── .env              # Environment variables (not committed)
-├── .vercel/          # Vercel deployment config
-├── package.json
-└── .gitignore
-```
-
----
-
-## ⚡ Getting Started
-
-### Prerequisites
-
-- Node.js ≥ 18
-- A MongoDB Atlas cluster
-
-### Installation
-
-```bash
-# Clone the repository
-git clone https://github.com/habib-web-dev1/home-hero-server.git
-cd home-hero-server
-
-# Install dependencies
-npm install
-```
-
-### Environment Variables
-
-Create a `.env` file in the root:
-
-```env
-DB_USER=your_mongodb_username
-DB_PASS=your_mongodb_password
+```dotenv
+MONGODB_URI=mongodb://127.0.0.1:27017
+FIREBASE_PROJECT_ID=your-firebase-project-id
 PORT=5000
+CLIENT_ORIGINS=http://localhost:5173
 ```
 
-### Run Locally
+The server selects **`home_db`** explicitly. Use an isolated MongoDB instance for development. Setting a different database name in the URI does not change that selection. Without `MONGODB_URI` the server falls back to the original Atlas host using `DB_USER` and `DB_PASS`.
 
-```bash
-npm start
+`CLIENT_ORIGINS` accepts additional comma-separated origins including scheme and port, without trailing slashes. Localhost and 127.0.0.1 on ports 5173 and 4173 are already allowed.
+
+Open [GET /](http://localhost:5000/) to check the process, then [GET /services?limit=1](http://localhost:5000/services?limit=1) to verify database access. An empty catalog is valid on a new database.
+
+## Authentication and roles
+
+Send a Firebase ID token from the matching client project on protected requests.
+
+```http
+Authorization: Bearer <firebase-id-token>
+Content-Type: application/json
 ```
 
-Server will be running at [http://localhost:5000](http://localhost:5000).
+The server verifies the token and reads the account role from MongoDB. New accounts start as `user`. Accounts with a stored UID must match the token UID. Legacy accounts without a UID require a verified email. A trusted database operator must assign the first `admin` role.
 
-You should see:
+The client’s one-click demos use tab-local fixtures. They do not issue API tokens, seed this database, or grant server privileges.
+
+## API reference
+
+| Resource | Routes | Access |
+| --- | --- | --- |
+| Catalog | `GET /services`, `GET /services/:id`, `GET /latest-services` | Public |
+| Listings | `GET /services/user/:email`, `POST /services`, `PATCH /services/:id`, `DELETE /services/:id` | Provider or admin, scoped to the owner |
+| Account | `POST /users`, `GET /users/role/:email`, `PATCH /users/me` | Signed-in account |
+| Administration | `GET /all-users`, `PATCH /users/admin/:id` | Admin |
+| Customer visits | `GET /bookings`, `POST /bookings`, `PATCH /bookings/:id` | Signed-in customer |
+| Availability | `GET /bookings/availability/:id?day=YYYY-MM-DD` | Signed-in account |
+| Provider visits | `GET /bookings/provider`, `PATCH /bookings/provider/:id` | Provider or admin |
+| Reviews | `POST /services/:serviceId/review` | Customer with a completed visit |
+| Planner | `GET /planner`, `PATCH /planner` | Signed-in UID. Include the current version on updates. |
+| Dashboards | `GET /user-stats/:email`, `GET /provider-stats/:email`, `GET /admin-stats` | Corresponding account or role |
+| Contact | `POST /contact` | Public. Returns a stored message reference. |
+| Inbox | `GET /contact`, `PATCH /contact/:id` | Admin |
+
+### Search the catalog
+
+```http
+GET /services?category=Cleaning&location=Mirpur&currency=BDT&maxPrice=5000&available=true&page=1&limit=12
+```
+
+`available=true` restricts results to listings linked to eligible provider or admin accounts. Booking and rescheduling also check eligibility. The client supplies a location string built from the selected area, district, and division.
+
+Include `"currency": "BDT"` when creating a taka listing. Omitting currency defaults to USD for compatibility. Pair price filters and sorting with `currency=BDT` or `currency=USD`. Dashboard totals keep completed visits in separate currencies. No payment is collected.
+
+### Request a visit
+
+Check availability for the service first. Send `POST /bookings` with a real service ID, a future date, and an available start time. All five daily slots use **Asia/Dhaka** time.
 
 ```json
 {
-  "message": "HomeHero Server Running",
-  "version": "2.0.0",
-  "status": "healthy"
+  "serviceId": "<service-object-id>",
+  "bookingDate": "2030-04-18",
+  "timeSlot": "11:00",
+  "address": "House 12, Road 4 | Mirpur, Dhaka, Dhaka Division",
+  "instructions": "Call on arrival."
 }
 ```
 
----
+The server copies the listing price and currency into the booking. To confirm a pending request, the provider sends `PATCH /bookings/provider/:id` with the current booking version.
 
-## 🚀 Deployment
-
-This server is deployed on **Vercel**. The `vercel.json` (if present) or default Node.js preset handles routing.
-
-To deploy your own instance:
-
-```bash
-npm install -g vercel
-vercel
+```json
+{ "action": "confirm", "version": 1 }
 ```
 
+Customers can `cancel` or `reschedule` pending and confirmed visits. Providers can `confirm`, `decline`, `cancel`, `start`, or `complete` a visit as its status allows. Use version `0` for older records without a version. On `409 Conflict`, refresh the booking and availability before retrying.
+
+## Testing and catalog checks
+
+| Command | What it checks |
+| --- | --- |
+| `npm test` | API behavior with mocked Firebase and MongoDB methods |
+| `npm run test:integration` | Disposable loopback MongoDB with synthetic identities. The first run may download a MongoDB binary. |
+| `npm run catalog:review -- ../catalog-review.json` | Read-only audit of the configured database. Exports listing details and provider eligibility to a new file. |
+| `node scripts/bangladesh.cjs` | Validates 64 sample listings, 23 provider profiles, and distinct local images in the sibling client checkout |
+
+For the Bangladesh sign-in and booking test, place `home-hero-client` and `home-hero-server` side by side. Install the Firebase CLI and run this from the server root with port 9198 free.
+
+```sh
+firebase emulators:exec --only auth --project demo-homehero-bd --config firebase.emulators.json "node scripts/bangladesh.cjs --test"
+```
+
+The [test script](scripts/bangladesh.cjs) creates temporary emulator accounts, checks provider ownership and booking delivery, and verifies currency totals in disposable MongoDB.
+
+## Deployment
+
+- [Vercel configuration](vercel.json) routes requests to [index.js](index.js). Set the production environment variables in Vercel and confirm the client origin and Firebase project ID.
+- Grant the database account access to `users`, `services`, `bookings`, `homePlans`, and `contactMessages`. The first reservation creates a unique sparse index on `bookings.slotKey`. Provision it ahead of time if the runtime cannot create indexes.
+- On staging, verify real Firebase sign-in, role restrictions, concurrent booking attempts, planner updates, and contact inbox delivery. Contact messages are stored in MongoDB. The API does not send email replies.
+- Configure abuse protection and message retention before opening public submissions. Release the client and API together.
+
 ---
 
-## 🔒 Security Notes
-
-- Input validation on all service creation requests
-- ObjectId format validation before DB queries
-- Email format validation on relevant endpoints
-- CORS restricted to known origins
-- Environment variables used for all secrets
-
----
-
-## 🔗 Related Repositories
-
-- 💻 **Frontend / Client:** [home-hero-client](https://github.com/habib-web-dev1/home-hero-client)
-
----
-
-## 📄 License
-
-This project is for portfolio and demonstration purposes.
-
----
-
-<div align="center">
-  Built with ❤️ by <a href="https://github.com/habib-web-dev1">habib-web-dev1</a>
-</div>
+[habib-web-dev1](https://github.com/habib-web-dev1) · Portfolio and demonstration project

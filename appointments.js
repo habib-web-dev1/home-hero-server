@@ -1,0 +1,144 @@
+const { ObjectId } = require("mongodb");
+
+const times = ["09:00", "11:00", "13:00", "15:00", "17:00"];
+const active = ["pending", "confirmed"];
+const conflict = "This booking changed or the time was taken. Refresh and try again.";
+
+function validDay(day) {
+  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const date = new Date(day);
+  return Number.isFinite(+date) && date.toISOString().startsWith(day);
+}
+
+function start(day, time) {
+  return new Date(day + "T" + time + ":00+06:00");
+}
+
+function schedule(body, providerEmail) {
+  const { bookingDate, timeSlot, address, instructions = "" } = body;
+  if (!validDay(bookingDate) || !times.includes(timeSlot) || start(bookingDate, timeSlot) <= new Date() ||
+      typeof address !== "string" || !address.trim() || address.length > 300 ||
+      typeof instructions !== "string" || instructions.length > 2000) return null;
+  return {
+    bookingDate, timeSlot, address: address.trim(), instructions: instructions.trim(),
+    startsAt: start(bookingDate, timeSlot), slotKey: [providerEmail, bookingDate, timeSlot].join("|"),
+  };
+}
+
+module.exports = function registerAppointments(app, { signedIn, provider, validateObjectId, bookings, services, users }) {
+  async function available(email) {
+    if (typeof email !== "string" || !email) return false;
+    const account = await users.findOne({ email }, { projection: { role: 1 } });
+    return ["provider", "admin"].includes(account?.role);
+  }
+  const unavailable = { message: "This provider is not accepting bookings." };
+
+  // An atomic unique constraint protects concurrent requests across all service listings.
+  // Old date-only records and released slots intentionally omit slotKey.
+  let indexReady;
+  async function reserve(res, operation) {
+    indexReady ??= bookings.createIndex({ slotKey: 1 }, { unique: true, sparse: true })
+      .catch(error => { indexReady = undefined; throw error; });
+    await indexReady;
+    try {
+      await operation();
+    } catch (error) {
+      if (error.code !== 11000) throw error;
+      res.status(409).json({ message: conflict });
+    }
+  }
+
+  app.get("/bookings/provider", provider, async (req, res) => {
+    const visits = await bookings.find({ providerEmail: req.identity.email })
+      .sort({ updatedAt: -1, createdAt: -1 }).toArray();
+    res.json(visits);
+  });
+
+  app.get("/bookings/availability/:id", signedIn, validateObjectId, async (req, res) => {
+    const { day } = req.query;
+    if (!validDay(day)) return res.sendStatus(400);
+    const service = await services.findOne({ _id: new ObjectId(req.params.id) });
+    if (!service) return res.sendStatus(404);
+    const providerEmail = service.provider?.email;
+    if (!await available(providerEmail)) return res.status(409).json(unavailable);
+    const taken = await bookings.find({ providerEmail, bookingDate: day, slotKey: { $exists: true } },
+      { projection: { timeSlot: 1, _id: 0 } }).map(visit => visit.timeSlot).toArray();
+    res.set("Cache-Control", "no-store").json(times.filter(time => !taken.includes(time) && start(day, time) > new Date()));
+  });
+
+  app.post("/bookings", signedIn, async (req, res) => {
+    const { serviceId } = req.body;
+    if (!ObjectId.isValid(serviceId)) return res.sendStatus(400);
+    const service = await services.findOne({ _id: new ObjectId(serviceId) });
+    if (!service) return res.sendStatus(404);
+    const providerEmail = service.provider?.email;
+    if (!await available(providerEmail)) return res.status(409).json(unavailable);
+    if (providerEmail === req.identity.email) return res.sendStatus(403);
+    const price = Number(service.price?.$numberInt ?? service.price);
+    if (!Number.isFinite(price) || price <= 0) return res.sendStatus(422);
+    const visit = schedule(req.body, providerEmail);
+    if (!visit) return res.status(400).json({ message: "Enter an address and choose a future time." });
+    await reserve(res, async () => {
+      const now = new Date();
+      const result = await bookings.insertOne({
+        ...visit, serviceId: service._id, serviceName: service.name, price,
+        currency: service.currency === "BDT" ? "BDT" : "USD",
+        providerEmail, userEmail: req.identity.email, userName: req.identity.name || req.identity.email,
+        status: "pending", version: 1, createdAt: now, updatedAt: now, bookedAt: now,
+      });
+      res.status(201).json(result);
+    });
+  });
+
+  const transitions = {
+    confirm: ["pending", "confirmed"], decline: ["pending", "declined"],
+    start: ["confirmed", "in-progress"], complete: ["in-progress", "completed"],
+    cancel: [active, "cancelled"], reschedule: [active, "pending"],
+  };
+
+  async function change(req, res, asProvider) {
+    const { action, version } = req.body;
+    if (!Object.hasOwn(transitions, action) || !Number.isSafeInteger(version) || version < 0) {
+      return res.sendStatus(400);
+    }
+    const [from, status] = transitions[action];
+    if (asProvider ? action === "reschedule" : !["cancel", "reschedule"].includes(action)) {
+      return res.sendStatus(403);
+    }
+    const filter = {
+      _id: new ObjectId(req.params.id),
+      [asProvider ? "providerEmail" : "userEmail"]: req.identity.email,
+      status: Array.isArray(from) ? { $in: from } : from,
+      version: version || { $exists: false },
+    };
+    const visit = await bookings.findOne(filter);
+    if (!visit) return res.status(409).json({ message: conflict });
+    const now = new Date();
+    const update = { $set: { status, updatedAt: now }, $inc: { version: 1 } };
+    if (action === "reschedule") {
+      if (!await available(visit.providerEmail) || !ObjectId.isValid(visit.serviceId) ||
+          !await services.findOne({ _id: new ObjectId(visit.serviceId), "provider.email": visit.providerEmail })) {
+        return res.status(409).json(unavailable);
+      }
+      const revised = schedule(req.body, visit.providerEmail);
+      if (!revised || revised.slotKey === visit.slotKey) {
+        return res.status(400).json({ message: "Select a different future appointment and enter an address." });
+      }
+      Object.assign(update.$set, revised);
+    }
+    if (action === "start" && visit.startsAt && visit.startsAt > now) {
+      return res.status(409).json({ message: "The scheduled start time has not arrived." });
+    }
+    if (["cancel", "decline", "complete"].includes(action)) update.$unset = { slotKey: 1 };
+    const commit = async () => {
+      const result = await bookings.updateOne(filter, update);
+      if (!result.modifiedCount) return res.status(409).json({ message: conflict });
+      res.json({ success: true, status });
+    };
+    if (action === "reschedule") return reserve(res, commit);
+    await commit();
+  }
+
+  app.patch("/bookings/:id", signedIn, validateObjectId, (req, res) => change(req, res, false));
+  app.patch("/bookings/provider/:id", provider, validateObjectId, (req, res) => change(req, res, true));
+};

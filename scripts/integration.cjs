@@ -1,0 +1,170 @@
+const { MongoMemoryServer } = require("mongodb-memory-server-core");
+const assert = require("node:assert/strict");
+const { MongoClient } = require("mongodb");
+(async () => {
+  const mem = await MongoMemoryServer.create({
+    instance: { ip: "127.0.0.1", launchTimeout: 60000 },
+  });
+  let http;
+  const uri = mem.getUri();
+  assert.match(uri, /^mongodb:\/\/127\.0\.0\.1:\d+\//);
+  process.env.MONGODB_URI = uri;
+  process.env.DOTENV_CONFIG_QUIET = "true";
+  const dbClient = new MongoClient(uri);
+  try {
+    const app = require("../index");
+    const db = dbClient.db("home_db");
+    const users = ["provider", "user", "admin"].map((role) => ({
+      email: role + "@example.test",
+      role,
+      uid: role,
+    }));
+    await db.collection("users").insertMany(users);
+    require("firebase-admin/auth").getAuth().verifyIdToken = async (key) =>
+      users.find((u) => u.uid === key);
+    http = app.listen(0, "127.0.0.1");
+    await new Promise((r) => http.once("listening", r));
+    async function request(
+      path,
+      role = "user",
+      method = "GET",
+      body,
+      code = 200,
+    ) {
+      const r = await fetch("http://127.0.0.1:" + http.address().port + path, {
+        method,
+        headers: {
+          Authorization: "Bearer " + role,
+          "Content-Type": "application/json",
+        },
+        body: body && JSON.stringify(body),
+      });
+      const text = await r.text();
+      if (code) assert.equal(r.status, code, path + " " + text.slice(0, 80));
+      return { status: r.status, data: JSON.parse(text) };
+    }
+    const item = {
+      name: "Fixture",
+      price: 45,
+      category: "Cleaning",
+      description: "Sample service",
+      image: "https://example.test/one.jpg",
+      serviceArea: "Dhaka",
+      provider: { name: "Example" },
+    };
+    const first = await request("/services", "provider", "POST", item, 201);
+    const serviceId = first.data.insertedId;
+    const other = await request(
+      "/services",
+      "provider",
+      "POST",
+      { ...item, name: "Second" },
+      201,
+    );
+    const visit = {
+      serviceId,
+      bookingDate: "2099-02-01",
+      timeSlot: "09:00",
+      address: "Sample address",
+    };
+    const both = await Promise.all(
+      [serviceId, other.data.insertedId].map((id) =>
+        request("/bookings", "user", "POST", { ...visit, serviceId: id }, 0),
+      ),
+    );
+    assert.deepEqual(both.map((r) => r.status).sort(), [201, 409]);
+    console.log("Concurrent reservation: one accepted, one conflict");
+    const slots = await request(
+      "/bookings/availability/" + serviceId + "?day=" + visit.bookingDate,
+    );
+    assert(!slots.data.includes(visit.timeSlot));
+    const list = await request("/bookings");
+    assert.equal(list.data.length, 1);
+    const id = list.data[0]._id;
+    await request("/bookings/provider/" + id, "provider", "PATCH", {
+      action: "confirm",
+      version: 1,
+    });
+    await request("/bookings/" + id, "user", "PATCH", {
+      ...visit,
+      timeSlot: "11:00",
+      action: "reschedule",
+      version: 2,
+    });
+    await request("/bookings/" + id, "user", "PATCH", {
+      action: "cancel",
+      version: 3,
+    });
+    const following = await request("/bookings", "user", "POST", visit, 201);
+    assert.equal(
+      (await request("/provider-stats/provider@example.test", "provider")).data
+        .bookingCount,
+      2,
+    );
+    console.log(
+      "Availability, confirmation, reschedule, cancellation, reuse and provider stats passed",
+    );
+    const itemId = following.data.insertedId;
+    await request("/bookings/provider/" + itemId, "provider", "PATCH", {
+      action: "confirm",
+      version: 1,
+    });
+    await db
+      .collection("bookings")
+      .updateOne({ version: 2 }, { $set: { startsAt: new Date(0) } });
+    await request("/bookings/provider/" + itemId, "provider", "PATCH", {
+      action: "start",
+      version: 2,
+    });
+    await request("/bookings/provider/" + itemId, "provider", "PATCH", {
+      action: "complete",
+      version: 3,
+    });
+    await request("/services/" + serviceId + "/review", "user", "POST", {
+      rating: 5,
+      comment: "Fixture review",
+    });
+    assert.equal(
+      (await request("/services/" + serviceId)).data.data.averageRating,
+      5,
+    );
+    assert.equal(
+      (await request("/user-stats/user@example.test")).data.totalSpent,
+      45,
+    );
+    console.log("Completion, review and revenue passed");
+    await request("/planner", "user", "PATCH", {
+      version: 0,
+      saved: [serviceId],
+      compare: [],
+      tasks: [],
+    });
+    assert.equal((await request("/planner")).data.version, 1);
+    const ref = (
+      await request(
+        "/contact",
+        "user",
+        "POST",
+        {
+          name: "Example",
+          email: "user@example.test",
+          topic: "Booking",
+          message: "Question",
+        },
+        201,
+      )
+    ).data.reference;
+    assert.equal((await request("/contact", "admin")).data.total, 1);
+    await request("/contact/" + ref, "admin", "PATCH", { resolved: true });
+    console.log("Planner, contact and inbox passed");
+  } finally {
+    http?.close();
+    await dbClient.close();
+    await mem.stop();
+  }
+})()
+  .then(() => process.exit(0))
+  .catch((e) => {
+    console.error(e.message);
+    process.exit(1);
+  });
