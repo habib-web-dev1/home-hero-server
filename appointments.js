@@ -1,6 +1,6 @@
 const { ObjectId } = require("mongodb");
 
-const times = ["09:00", "11:00", "13:00", "15:00", "17:00"];
+const { starts: times, working, defaults, teamPattern } = require("./provider-profile");
 const active = ["pending", "confirmed"];
 const conflict = "This booking changed or the time was taken. Refresh and try again.";
 
@@ -28,8 +28,8 @@ function schedule(body, providerEmail) {
 module.exports = function registerAppointments(app, { signedIn, provider, validateObjectId, bookings, services, users }) {
   async function available(email) {
     if (typeof email !== "string" || !email) return false;
-    const account = await users.findOne({ email }, { projection: { role: 1 } });
-    return ["provider", "admin"].includes(account?.role);
+    const account = await users.findOne({ email }, { projection: { role: 1, hours: 1 } });
+    return ["provider", "admin"].includes(account?.role) && account;
   }
   const unavailable = { message: "This provider is not accepting bookings." };
 
@@ -48,22 +48,22 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     }
   }
 
-  function freeTimes(day, taken) {
+  function freeTimes(day, taken, hours) {
     const now = new Date();
-    return times.filter(time => !taken.includes(time) && start(day, time) > now);
+    return times.filter(time => working(day, time, hours) && !taken.includes(time) && start(day, time) > now);
   }
 
-  async function openSlots(providerEmail, day) {
+  async function openSlots(providerEmail, day, hours) {
     const taken = await bookings.find({ providerEmail, bookingDate: day, slotKey: { $exists: true } },
       { projection: { timeSlot: 1, _id: 0 } }).map(visit => visit.timeSlot).toArray();
-    return freeTimes(day, taken);
+    return freeTimes(day, taken, hours);
   }
 
   app.get("/providers", async (req, res) => {
     const day = req.query.day ?? new Date(Date.now() + 6 * 3600000).toISOString().slice(0, 10);
     if (!validDay(day)) return res.sendStatus(400);
-    const teams = await users.find({ teamId: /^bd-team-[0-9]{2}$/, role: { $in: ["provider", "admin"] } },
-      { projection: { name: 1, teamId: 1, email: 1, city: 1, area: 1 } }).sort({ name: 1 }).toArray();
+    const teams = await users.find({ teamId: teamPattern, role: { $in: ["provider", "admin"] } },
+      { projection: { name: 1, teamId: 1, email: 1, city: 1, area: 1, bio: 1, hours: 1, photoVersion: 1, serviceAreas: 1 } }).sort({ name: 1 }).toArray();
     const emails = teams.map(team => team.email);
     const [rows, reservations] = await Promise.all([
       services.find({ "provider.email": { $in: emails }, archivedAt: { $exists: false } },
@@ -72,14 +72,14 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
       bookings.find({ providerEmail: { $in: emails }, bookingDate: day, slotKey: { $exists: true } },
         { projection: { providerEmail: 1, timeSlot: 1 } }).toArray(),
     ]);
-    const providers = teams.map(({ name, teamId, city, area, email }) => {
+    const providers = teams.map(({ name, teamId, city, area, email, hours, serviceAreas, bio, photoVersion }) => {
       const owned = rows.filter(row => row.provider.email === email);
       const ratings = owned.flatMap(row => row.reviews || []).map(r => Number(r.rating)).filter(n => n >= 1 && n <= 5);
       const taken = reservations.filter(v => v.providerEmail === email).map(v => v.timeSlot);
       return {
-        name, teamId, city, area, reviewCount: ratings.length,
+        name, teamId, city, area, serviceAreas, bio, photoVersion, reviewCount: ratings.length,
         rating: ratings.length ? ratings.reduce((sum, n) => sum + n, 0) / ratings.length : null,
-        slots: owned.length ? freeTimes(day, taken) : [],
+        slots: owned.length ? freeTimes(day, taken, hours) : [],
         listings: owned.map(({ _id, name, category, serviceArea, sourceId }) => ({ _id, name, category, serviceArea, sourceId })),
       };
     });
@@ -90,9 +90,9 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     const { teamId } = req.params;
     const day = req.query.day ?? new Date(Date.now() + 6 * 3600000).toISOString().slice(0, 10);
     if (!validDay(day)) return res.sendStatus(400);
-    if (!/^bd-team-[0-9]{2}$/.test(teamId)) return res.sendStatus(404);
+    if (!teamPattern.test(teamId)) return res.sendStatus(404);
     const team = await users.findOne({ teamId, role: { $in: ["provider", "admin"] } },
-      { projection: { name: 1, email: 1, city: 1, area: 1 } });
+      { projection: { name: 1, email: 1, city: 1, area: 1, bio: 1, hours: 1, photoVersion: 1, serviceAreas: 1 } });
     if (!team?.email) return res.sendStatus(404);
     const rows = await services.find({ "provider.email": team.email, archivedAt: { $exists: false } },
       { projection: { name: 1, category: 1, image: 1, price: 1, currency: 1, unit: 1, serviceArea: 1, sourceId: 1,
@@ -105,11 +105,11 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
       return item;
     });
     reviews.sort((a, b) => new Date(b.date) - new Date(a.date));
-    const areas = [...new Set(rows.map(row => row.serviceArea).filter(Boolean))];
+    const areas = team.serviceAreas?.length ? team.serviceAreas : [...new Set(rows.map(row => row.serviceArea).filter(Boolean))];
     res.set("Cache-Control", "no-store").json({
-      teamId, name: team.name, city: team.city, area: team.area, areas, listings, reviews,
+      teamId, name: team.name, bio: team.bio, photoVersion: team.photoVersion, hours: team.hours || defaults, city: team.city, area: team.area, areas, listings, reviews,
       rating: reviews.length ? reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length : null,
-      day, slots: rows.length ? await openSlots(team.email, day) : [],
+      day, slots: rows.length ? await openSlots(team.email, day, team.hours) : [],
     });
   });
 
@@ -125,8 +125,9 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     const service = await services.findOne({ _id: new ObjectId(req.params.id) });
     if (!service) return res.sendStatus(404);
     const providerEmail = service.provider?.email;
-    if (!await available(providerEmail)) return res.status(409).json(unavailable);
-    res.set("Cache-Control", "no-store").json(await openSlots(providerEmail, day));
+    const account = await available(providerEmail);
+    if (!account) return res.status(409).json(unavailable);
+    res.set("Cache-Control", "no-store").json(await openSlots(providerEmail, day, account.hours));
   });
 
   app.post("/bookings", signedIn, async (req, res) => {
@@ -135,12 +136,14 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     const service = await services.findOne({ _id: new ObjectId(serviceId), archivedAt: { $exists: false } });
     if (!service) return res.sendStatus(404);
     const providerEmail = service.provider?.email;
-    if (!await available(providerEmail)) return res.status(409).json(unavailable);
+    const account = await available(providerEmail);
+    if (!account) return res.status(409).json(unavailable);
     if (providerEmail === req.identity.email) return res.sendStatus(403);
     const price = Number(service.price?.$numberInt ?? service.price);
     if (!Number.isFinite(price) || price <= 0) return res.sendStatus(422);
     const visit = schedule(req.body, providerEmail);
     if (!visit) return res.status(400).json({ message: "Enter an address and choose a future time." });
+    if (!working(visit.bookingDate, visit.timeSlot, account.hours)) return res.status(409).json({ message: "Outside provider working hours." });
     await reserve(res, async () => {
       const now = new Date();
       const result = await bookings.insertOne({
@@ -179,12 +182,13 @@ module.exports = function registerAppointments(app, { signedIn, provider, valida
     const now = new Date();
     const update = { $set: { status, updatedAt: now }, $inc: { version: 1 } };
     if (action === "reschedule") {
-      if (!await available(visit.providerEmail) || !ObjectId.isValid(visit.serviceId) ||
+      const account = await available(visit.providerEmail);
+      if (!account || !ObjectId.isValid(visit.serviceId) ||
           !await services.findOne({ _id: new ObjectId(visit.serviceId), "provider.email": visit.providerEmail })) {
         return res.status(409).json(unavailable);
       }
       const revised = schedule(req.body, visit.providerEmail);
-      if (!revised || revised.slotKey === visit.slotKey) {
+      if (!revised || !working(revised.bookingDate, revised.timeSlot, account.hours) || revised.slotKey === visit.slotKey) {
         return res.status(400).json({ message: "Select a different future appointment and enter an address." });
       }
       Object.assign(update.$set, revised);

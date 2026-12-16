@@ -68,6 +68,37 @@ const { MongoClient } = require("mongodb");
       timeSlot: "09:00",
       address: "Sample address",
     };
+    const endpoint = "/provider-profile";
+    await request(endpoint, "user", "GET", undefined, 403);
+    const initial = (await request(endpoint, "provider")).data;
+    assert.equal(initial.version, 0);
+    const jpeg = require("jpeg-js").encode({ width: 100, height: 100, data: Buffer.alloc(40000, 127) }).data;
+    const edit = { bio: "Local team", serviceAreas: ["Mirpur, Dhaka, Dhaka Division"],
+      version: 0, hours: Array(7).fill(["11:00", "15:00"]), photo: "data:image/jpeg;base64," + jpeg.toString("base64") };
+    await request(endpoint, "provider", "PATCH", { ...edit, photo: "invalid" }, 400);
+    await request(endpoint, "provider", "PATCH", { ...edit, hours: [] }, 400);
+    await request(endpoint, "user", "PATCH", edit, 403);
+    const saved = (await request(endpoint, "provider", "PATCH", edit)).data;
+    await request(endpoint, "provider", "PATCH", edit, 409);
+    const imagePath = "/providers/bd-team-01/photo/" + saved.photoVersion;
+    const image = await fetch("http://127.0.0.1:" + http.address().port + imagePath);
+    assert.equal(image.headers.get("content-type"), "image/jpeg");
+    const page = (await request("/providers/bd-team-01?day=" + visit.bookingDate)).data;
+    assert.equal(page.bio, edit.bio);
+    assert.deepEqual(page.areas, edit.serviceAreas);
+    assert.deepEqual(page.slots, ["11:00", "13:00"]);
+    assert.equal((await request("/providers?day=" + visit.bookingDate)).data.providers[0].photoVersion, saved.photoVersion);
+    const listed = (await request("/services?location=Mirpur")).data.data;
+    assert.equal(listed.length, 2);
+    assert.equal(listed[0].photoVersion, saved.photoVersion);
+    assert.deepEqual(listed[0].serviceAreas, edit.serviceAreas);
+    assert.equal((await request("/services?location=Sylhet")).data.data.length, 0);
+    await request("/bookings", "user", "POST", visit, 409);
+    await request(endpoint, "provider", "PATCH", { ...edit, hours: Array(7).fill(null), version: 1, photo: null });
+    assert.deepEqual((await request("/bookings/availability/" + serviceId + "?day=" + visit.bookingDate)).data, []);
+    await request(imagePath, "user", "GET", undefined, 404);
+    await request(endpoint, "provider", "PATCH", { ...initial, version: 2 });
+    console.log("Provider editing, photo removal, location filters and schedule enforcement passed");
     const both = await Promise.all(
       [serviceId, other.data.insertedId].map((id) =>
         request("/bookings", "user", "POST", { ...visit, serviceId: id }, 0),
@@ -102,6 +133,12 @@ const { MongoClient } = require("mongodb");
       action: "confirm",
       version: 1,
     });
+    await request(endpoint, "provider", "PATCH", { ...initial, version: 3, hours: Array(7).fill(null) });
+    await request("/bookings/" + id, "user", "PATCH", {
+      ...visit, timeSlot: "11:00", action: "reschedule", version: 2,
+    }, 400);
+    assert.equal((await request("/bookings")).data[0].status, "confirmed");
+    await request(endpoint, "provider", "PATCH", { ...initial, version: 4 });
     await request("/bookings/" + id, "user", "PATCH", {
       ...visit,
       timeSlot: "11:00",

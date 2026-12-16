@@ -120,10 +120,12 @@ function authorize(...roles) {
     }
     const { email, uid, email_verified } = req.identity;
     if (!email || (req.params.email && req.params.email !== email)) return res.sendStatus(403);
-    const account = await userCollection.findOne({ email });
+    const account = await userCollection.findOne({ email }, { projection: { role: 1, uid: 1, teamId: 1, photoVersion: 1 } });
     if (account && (account.uid ? account.uid !== uid : !email_verified)) {
       return res.status(403).json({ message: "Verify your account email to access legacy records." });
     }
+    req.teamId = account?.teamId;
+    req.photoVersion = account?.photoVersion;
     req.role = account?.role || "user";
     if (roles.length && !roles.includes(req.role)) return res.sendStatus(403);
     next();
@@ -133,6 +135,7 @@ function authorize(...roles) {
 const signedIn = authorize();
 const provider = authorize("provider", "admin");
 const admin = authorize("admin");
+require("./provider-profile").register(app, provider, userCollection, serviceCollection);
 
 app.post("/users", signedIn, async (req, res) => {
   try {
@@ -160,7 +163,7 @@ app.post("/users", signedIn, async (req, res) => {
 // Get User Role
 app.get("/users/role/:email", signedIn, async (req, res) => {
   try {
-    res.json({ success: true, role: req.role });
+    res.json({ success: true, role: req.role, teamId: req.teamId, photoVersion: req.photoVersion });
   } catch (error) {
     console.error("Error fetching role:", error);
     res.status(500).json({ success: false, message: "Error fetching role" });
@@ -244,11 +247,13 @@ async function publicListings(filter, sort, skip, limit, details = false) {
     { $lookup: {
       from: "users", localField: "provider.email", foreignField: "email",
       as: "accounts", pipeline: [
-        { $match: { role: { $in: ["provider", "admin"] } } }, { $project: { _id: 1, teamId: 1, name: 1 } },
+        { $match: { role: { $in: ["provider", "admin"] } } }, { $project: { _id: 1, teamId: 1, name: 1, photoVersion: 1, serviceAreas: 1 } },
       ],
     } },
     { $set: {
       bookable: { $gt: [{ $size: "$accounts" }, 0] },
+      photoVersion: { $arrayElemAt: ["$accounts.photoVersion", 0] },
+      serviceAreas: { $arrayElemAt: ["$accounts.serviceAreas", 0] },
       teamId: { $arrayElemAt: ["$accounts.teamId", 0] },
       "provider.name": { $ifNull: [{ $arrayElemAt: ["$accounts.name", 0] }, "$provider.name"] },
     } },
@@ -282,7 +287,14 @@ app.get("/services", async (req, res) => {
       query.$or = ["name", "description", "category", "provider.name"].map(key => ({ [key]: literal(search) }));
     }
     if (location) {
-      query.$and = [{ $or: [{ serviceArea: literal(location) }, { "provider.location": literal(location) }] }];
+      const overrides = await userCollection.find({ "serviceAreas.0": { $exists: true }, role: { $in: ["provider", "admin"] } },
+        { projection: { email: 1, serviceAreas: 1 } }).toArray();
+      const pattern = literal(location);
+      query.$and = [{ $or: [
+        { "provider.email": { $in: overrides.filter(u => u.serviceAreas.some(area => pattern.test(area))).map(u => u.email) } },
+        { "provider.email": { $nin: overrides.map(u => u.email) },
+          $or: [{ serviceArea: pattern }, { "provider.location": pattern }] },
+      ] }];
     }
     if (req.query.available === "true") {
       const emails = await userCollection.find({ role: { $in: ["provider", "admin"] } },
@@ -399,11 +411,13 @@ app.get("/services/user/:email", provider, async (req, res) => {
         .json({ success: false, message: "Invalid email format" });
     }
 
+    const profile = await userCollection.findOne({ email }, { projection: { serviceAreas: 1 } });
     const query = { ...published, "provider.email": email };
     const result = await serviceCollection
       .find(query)
       .sort({ createdAt: -1 })
       .toArray();
+    if (profile?.serviceAreas?.length) for (const item of result) item.serviceAreas = profile.serviceAreas;
     res.json({ success: true, data: result });
   } catch (error) {
     console.error("Error fetching user services:", error);
